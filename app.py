@@ -1,0 +1,368 @@
+"""
+songserver3 — Search G song-fetch service (replaces songserver2).
+
+Contract (unchanged from songserver2 so the n8n "Song Prepare" node works as-is):
+
+    GET /prepare?q=<youtube search query>
+      -> 200 {"data": {"url": "https://<host>/files/<key>.mp3", ...meta}}   on success
+      -> 200 {"data": {"url": ""}, "error": "<stage>: <detail>"}           on any failure
+         (empty url makes the n8n Reply: Song node fall back to the free
+          YouTube-link reply instead of charging for a broken MMS)
+
+    GET /files/<key>.mp3   — the audio Twilio fetches (audio/mpeg, <= MAX_MEDIA_BYTES)
+    GET /healthz           — health/keep-warm endpoint
+
+Why the output is a CLIP, not the full song:
+    Twilio caps non-image MMS media at 500 KB (API) and US toll-free carriers
+    cap it at 0.6 MB (AT&T/T-Mobile/Verizon; error 11751 beyond that).
+    A full 3-5 minute song cannot fit at listenable quality, so we send the
+    first CLIP_SECONDS at AUDIO_KBPS mono, sized to stay under MAX_MEDIA_BYTES.
+    Songs short enough to fit whole are sent whole.
+
+Env knobs (all optional):
+    MAX_MEDIA_BYTES=470000   hard output cap (Twilio accepted-media limit is 500 KB)
+    CLIP_SECONDS=80          clip length when the full song can't fit
+    AUDIO_KBPS=48            mp3 CBR bitrate (mono)
+    SAMPLE_RATE=44100        output sample rate ('' = keep source)
+    MAX_DURATION_S=1200      skip absurd results (10-hour loops etc.)
+    FETCH_TIMEOUT_S=85       total budget per /prepare (Render/Cloudflare kills ~100s)
+    FILE_TTL_S=21600         delete served files after 6h
+    MAX_CONCURRENT=1         yt-dlp+ffmpeg jobs in parallel
+    PUBLIC_BASE_URL=         override link host (default: derived from request)
+    COOKIES_FILE=            netscape cookies.txt (entrypoint sets it from YTDLP_COOKIES_B64)
+    YTDLP_EXTRACTOR_ARGS=    e.g. "youtube:player_client=android_vr,tv" (debug override)
+    SONGSERVER_MOCK=         "1" = synthesize a test tone instead of hitting YouTube
+"""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import yt_dlp
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+log = logging.getLogger("songserver3")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+# ---------------------------------------------------------------- config
+def _int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+FILES_DIR = Path(os.environ.get("FILES_DIR", "/tmp/songs"))
+MAX_MEDIA_BYTES = _int("MAX_MEDIA_BYTES", 470_000)
+CLIP_SECONDS = _int("CLIP_SECONDS", 80)
+AUDIO_KBPS = _int("AUDIO_KBPS", 48)
+SAMPLE_RATE = os.environ.get("SAMPLE_RATE", "44100")
+MAX_DURATION_S = _int("MAX_DURATION_S", 1200)
+FETCH_TIMEOUT_S = _int("FETCH_TIMEOUT_S", 85)
+FILE_TTL_S = _int("FILE_TTL_S", 6 * 3600)
+MAX_CONCURRENT = _int("MAX_CONCURRENT", 1)
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
+EXTRACTOR_ARGS_RAW = os.environ.get("YTDLP_EXTRACTOR_ARGS", "")
+MOCK = os.environ.get("SONGSERVER_MOCK", "") == "1"
+
+FILES_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="songserver3")
+_sem = asyncio.Semaphore(MAX_CONCURRENT)
+_inflight: dict[str, asyncio.Future] = {}
+
+BOT_CHECK_MARKERS = (
+    "confirm you're not a bot",
+    "confirm you’re not a bot",
+    "sign in to confirm",
+    "login_required",
+)
+RETRY_CLIENT_CHAIN = "android_vr,tv,web_embedded"  # PO-token-free per yt-dlp wiki
+
+
+# ---------------------------------------------------------------- helpers
+def _parse_extractor_args(raw: str) -> dict:
+    """'youtube:player_client=a,b;other=x' -> {'youtube': {'player_client': ['a','b'], ...}}"""
+    out: dict = {}
+    if not raw:
+        return out
+    for chunk in raw.split(" "):
+        if ":" not in chunk:
+            continue
+        ie, args = chunk.split(":", 1)
+        d = out.setdefault(ie, {})
+        for pair in args.split(";"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                d[k.strip()] = [s.strip() for s in v.split(",") if s.strip()]
+    return out
+
+
+def _ydl_opts(tmpdir: str, player_client: str | None = None) -> dict:
+    ea = _parse_extractor_args(EXTRACTOR_ARGS_RAW)
+    if player_client and "youtube" not in ea:
+        ea["youtube"] = {"player_client": player_client.split(",")}
+    opts = {
+        "noplaylist": True,
+        "format": "ba[filesize<30M]/ba[filesize_approx<30M]/ba/b",
+        "match_filter": yt_dlp.utils.match_filter_func(
+            f"duration<{MAX_DURATION_S} & !is_live"
+        ),
+        "max_filesize": 60_000_000,
+        "paths": {"home": tmpdir},
+        "outtmpl": {"default": "%(id)s.%(ext)s"},
+        "retries": 4,
+        "extractor_retries": 2,
+        "fragment_retries": 4,
+        "socket_timeout": 15,
+        "sleep_interval_requests": 0.75,
+        "quiet": True,
+        "noprogress": True,
+        "no_warnings": True,
+    }
+    if ea:
+        opts["extractor_args"] = ea
+    if COOKIES_FILE and Path(COOKIES_FILE).exists():
+        opts["cookiefile"] = COOKIES_FILE
+    return opts
+
+
+def _classify_error(msg: str) -> str:
+    m = msg.lower()
+    if any(s in m for s in BOT_CHECK_MARKERS):
+        return "bot_check"
+    if "403" in m:
+        return "forbidden_403"
+    if "requested format is not available" in m:
+        return "no_format"
+    if "try again later" in m:
+        return "rate_limited"
+    if "unavailable" in m:
+        return "unavailable"
+    if "timed out" in m or "timeout" in m:
+        return "timeout"
+    return "download_error"
+
+
+def _search_and_download(query: str, tmpdir: str) -> dict:
+    """Blocking: search YouTube, download best audio. Returns info of the entry."""
+    if MOCK:  # sandbox/local testing without YouTube access
+        src = Path(tmpdir) / "mock0000000.wav"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+             "sine=frequency=440:duration=200", str(src)],
+            check=True, timeout=60,
+        )
+        return {"id": "mock0000000", "title": f"MOCK {query}", "duration": 200,
+                "filepath": str(src)}
+
+    last_err = None
+    for attempt, client in enumerate((None, RETRY_CLIENT_CHAIN)):
+        try:
+            with yt_dlp.YoutubeDL(_ydl_opts(tmpdir, client)) as ydl:
+                info = ydl.extract_info(f"ytsearch1:{query}", download=True)
+            entries = info.get("entries") or []
+            if not entries or entries[0] is None:
+                raise RuntimeError("no search results")
+            e = entries[0]
+            fp = None
+            rd = e.get("requested_downloads") or []
+            if rd:
+                fp = rd[0].get("filepath")
+            if not fp:  # fall back to newest file in tmpdir
+                cand = sorted(Path(tmpdir).glob("*"), key=lambda p: p.stat().st_mtime)
+                fp = str(cand[-1]) if cand else None
+            if not fp or not Path(fp).exists():
+                raise RuntimeError("download produced no file")
+            return {"id": e.get("id", ""), "title": e.get("title", ""),
+                    "duration": e.get("duration"), "filepath": fp}
+        except Exception as exc:  # noqa: BLE001
+            kind = _classify_error(str(exc))
+            last_err = f"{kind}: {str(exc)[:180]}"
+            log.warning("attempt %s (client=%s) failed: %s", attempt + 1, client or "default", last_err)
+            if kind not in ("bot_check", "forbidden_403", "no_format"):
+                break  # retrying other clients won't help
+    raise RuntimeError(last_err or "unknown download error")
+
+
+def _probe_duration(path: str) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "json", path],
+        capture_output=True, text=True, timeout=30,
+    )
+    try:
+        return float(json.loads(out.stdout)["format"]["duration"])
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _encode_mp3(src: str, dst: Path, duration: float) -> dict:
+    """Clip + transcode to mono MP3 that fits MAX_MEDIA_BYTES."""
+    kbps = AUDIO_KBPS
+    # full song if it fits at the configured bitrate, else clip
+    full_fits = duration > 0 and (duration * kbps * 1000 / 8) <= MAX_MEDIA_BYTES * 0.94
+    clip = None if full_fits else min(
+        CLIP_SECONDS, int(MAX_MEDIA_BYTES * 0.94 * 8 / (kbps * 1000))
+    )
+    for attempt_kbps in (kbps, max(24, int(kbps * 0.75))):
+        cmd = ["ffmpeg", "-v", "error", "-y", "-i", src]
+        if clip:
+            cmd += ["-t", str(clip)]
+        cmd += ["-vn", "-ac", "1", "-codec:a", "libmp3lame", "-b:a", f"{attempt_kbps}k"]
+        if SAMPLE_RATE:
+            cmd += ["-ar", SAMPLE_RATE]
+        cmd += ["-id3v2_version", "3", str(dst)]
+        subprocess.run(cmd, check=True, timeout=120)
+        size = dst.stat().st_size
+        if size <= MAX_MEDIA_BYTES:
+            return {"bytes": size, "clipped": bool(clip), "clip_seconds": clip,
+                    "kbps": attempt_kbps}
+        log.warning("encode too big (%s bytes) at %sk, retrying lower", size, attempt_kbps)
+    raise RuntimeError(f"encoded file still over {MAX_MEDIA_BYTES} bytes")
+
+
+def _prepare_blocking(query: str, key: str) -> dict:
+    t0 = time.time()
+    final = FILES_DIR / f"{key}.mp3"
+    meta_path = FILES_DIR / f"{key}.json"
+    with tempfile.TemporaryDirectory(prefix="dl-") as tmpdir:
+        info = _search_and_download(query, tmpdir)
+        duration = info.get("duration") or _probe_duration(info["filepath"])
+        if duration and duration > MAX_DURATION_S:
+            raise RuntimeError(f"result too long ({int(duration)}s)")
+        enc = _encode_mp3(info["filepath"], final, float(duration or 0))
+    meta = {
+        "title": info.get("title", ""), "video_id": info.get("id", ""),
+        "duration": duration, **enc, "query": query,
+        "created": int(time.time()), "took_s": round(time.time() - t0, 1),
+    }
+    meta_path.write_text(json.dumps(meta))
+    log.info("prepared %s -> %s (%s bytes, clipped=%s, %.1fs)",
+             query[:60], final.name, enc["bytes"], enc["clipped"], time.time() - t0)
+    return meta
+
+
+# ---------------------------------------------------------------- routes
+def _base_url(request: Request) -> str:
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
+    proto = request.headers.get("x-forwarded-proto", "https")
+    return f"{proto}://{host}"
+
+
+def _ok(request: Request, key: str, meta: dict) -> JSONResponse:
+    return JSONResponse({"data": {
+        "url": f"{_base_url(request)}/files/{key}.mp3",
+        "title": meta.get("title", ""), "video_id": meta.get("video_id", ""),
+        "duration": meta.get("duration"), "clipped": meta.get("clipped"),
+        "clip_seconds": meta.get("clip_seconds"), "bytes": meta.get("bytes"),
+        "cached": meta.get("cached", False),
+    }})
+
+
+def _fail(stage: str, detail: str) -> JSONResponse:
+    log.error("prepare failed at %s: %s", stage, detail)
+    return JSONResponse({"data": {"url": ""}, "error": f"{stage}: {detail[:300]}"})
+
+
+@app.get("/prepare")
+async def prepare(request: Request, q: str = ""):
+    query = re.sub(r"\s+", " ", (q or "")).strip()
+    if not query:
+        return _fail("input", "missing q parameter")
+    if len(query) > 200:
+        query = query[:200]
+    key = hashlib.sha1(query.lower().encode()).hexdigest()[:16]
+
+    final = FILES_DIR / f"{key}.mp3"
+    meta_path = FILES_DIR / f"{key}.json"
+    if final.exists() and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text())
+            meta["cached"] = True
+            final.touch()  # keep hot files alive past TTL
+            return _ok(request, key, meta)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if key in _inflight:  # same song requested twice concurrently
+        try:
+            meta = await asyncio.wait_for(asyncio.shield(_inflight[key]), FETCH_TIMEOUT_S)
+            return _ok(request, key, meta)
+        except Exception as exc:  # noqa: BLE001
+            return _fail("inflight", str(exc))
+
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    _inflight[key] = fut
+    try:
+        async with _sem:
+            meta = await asyncio.wait_for(
+                asyncio.to_thread(_prepare_blocking, query, key), FETCH_TIMEOUT_S
+            )
+        fut.set_result(meta)
+        return _ok(request, key, meta)
+    except asyncio.TimeoutError:
+        fut.set_exception(RuntimeError("timeout"))
+        return _fail("timeout", f"exceeded {FETCH_TIMEOUT_S}s budget")
+    except Exception as exc:  # noqa: BLE001
+        fut.set_exception(exc)
+        return _fail("prepare", str(exc))
+    finally:
+        _inflight.pop(key, None)
+
+
+@app.get("/files/{name}")
+async def files(name: str):
+    if not re.fullmatch(r"[0-9a-f]{16}\.mp3", name):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    path = FILES_DIR / name
+    if not path.exists():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(path, media_type="audio/mpeg", filename=name,
+                        content_disposition_type="inline")
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True, "yt_dlp": yt_dlp.version.__version__,
+            "ffmpeg": shutil.which("ffmpeg") is not None,
+            "deno": shutil.which("deno") is not None,
+            "cookies": bool(COOKIES_FILE and Path(COOKIES_FILE).exists()),
+            "files": len(list(FILES_DIR.glob("*.mp3"))), "mock": MOCK}
+
+
+@app.get("/")
+async def root():
+    return {"service": "songserver3", "usage": "/prepare?q=<song search query>"}
+
+
+# ---------------------------------------------------------------- cleanup
+async def _cleanup_loop():
+    while True:
+        try:
+            cutoff = time.time() - FILE_TTL_S
+            for p in FILES_DIR.glob("*"):
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cleanup: %s", exc)
+        await asyncio.sleep(1800)
+
+
+@app.on_event("startup")
+async def _startup():
+    asyncio.get_running_loop().create_task(_cleanup_loop())
+    log.info("songserver3 up. files=%s max=%sB clip=%ss %skbps mock=%s",
+             FILES_DIR, MAX_MEDIA_BYTES, CLIP_SECONDS, AUDIO_KBPS, MOCK)

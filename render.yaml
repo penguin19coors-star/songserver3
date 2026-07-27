@@ -1,0 +1,14 @@
+# One-service blueprint for songserver3.
+# Render dashboard: New + > Web Service > Public Git Repository also works
+# without this file — it's here so settings are reproducible.
+services:
+  - type: web
+    name: songserver3
+    runtime: docker
+    plan: starter          # change to `free` to trial it (15-min spin-down + ~1min cold start)
+    region: ohio           # closest to the PA/NY/WI customer base
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: YTDLP_COOKIES_B64   # optional: base64 cookies.txt from a THROWAWAY account
+        sync: false              # (leave empty unless YouTube bot-checks the Render IP)
