@@ -19,14 +19,15 @@ An empty `url` makes the patched n8n `Reply: Song` node send the free
 YouTube-link fallback instead of charging — the service failing is never
 customer-silent.
 
-## Why clips
+## Audio sizing
 
 Twilio caps non-image MMS media at **500 KB** (API level) and US toll-free
 carriers cap it at **0.6 MB** (AT&T / T-Mobile / Verizon — error 11751 beyond).
-A full song can't fit at listenable quality, so the service sends the first
-**~80 s at 48 kbps mono (~440 KB)** by default (the size formula may trim a few
-seconds to stay under the cap). Short songs that fit whole are sent whole.
-Tune with `CLIP_SECONDS` / `AUDIO_KBPS` / `MAX_MEDIA_BYTES`.
+Default `AUDIO_MODE=full` sends the **whole song** at the bitrate that fits:
+a 4-min song lands at 8 kbps mono (muffled but complete), a 3-min at 16 kbps,
+short songs get up to 48 kbps; only songs longer than ~7 min are truncated
+(even 8 kbps can't fit more under the cap). Prefer a shorter, better-sounding
+excerpt? Set `AUDIO_MODE=clip` (first `CLIP_SECONDS` at `AUDIO_KBPS`).
 
 ## Deploy on Render
 
@@ -65,8 +66,9 @@ Set `YTDLP_PRE=--pre` to ride the nightly channel if stable lags a breakage.
 | var | default | meaning |
 |---|---|---|
 | `MAX_MEDIA_BYTES` | 470000 | hard cap on served MP3 (Twilio accepted-media = 500 KB) |
-| `CLIP_SECONDS` | 80 | clip length when full song can't fit |
-| `AUDIO_KBPS` | 48 | MP3 CBR bitrate, mono |
+| `AUDIO_MODE` | full | `full` = whole song at fitting bitrate; `clip` = excerpt |
+| `CLIP_SECONDS` | 80 | clip length in clip mode |
+| `AUDIO_KBPS` | 48 | MP3 CBR bitrate ceiling, mono |
 | `MAX_DURATION_S` | 1200 | reject search results longer than this |
 | `FETCH_TIMEOUT_S` | 85 | per-request budget (proxy kills ~100 s) |
 | `FILE_TTL_S` | 21600 | served files deleted after 6 h (re-request re-creates) |

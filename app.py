@@ -12,18 +12,22 @@ Contract (unchanged from songserver2 so the n8n "Song Prepare" node works as-is)
     GET /files/<key>.mp3   — the audio Twilio fetches (audio/mpeg, <= MAX_MEDIA_BYTES)
     GET /healthz           — health/keep-warm endpoint
 
-Why the output is a CLIP, not the full song:
+Audio sizing:
     Twilio caps non-image MMS media at 500 KB (API) and US toll-free carriers
     cap it at 0.6 MB (AT&T/T-Mobile/Verizon; error 11751 beyond that).
-    A full 3-5 minute song cannot fit at listenable quality, so we send the
-    first CLIP_SECONDS at AUDIO_KBPS mono, sized to stay under MAX_MEDIA_BYTES.
-    Songs short enough to fit whole are sent whole.
+    AUDIO_MODE=full (default): the WHOLE song, bitrate computed to fit the cap
+    (a 4-minute song lands ~16 kbps mono — muffled but complete; short songs
+    get up to AUDIO_KBPS). Songs longer than ~7 min still get truncated — even
+    8 kbps can't fit more under the cap.
+    AUDIO_MODE=clip: first CLIP_SECONDS at AUDIO_KBPS instead (better sound,
+    partial song).
 
 Env knobs (all optional):
     MAX_MEDIA_BYTES=470000   hard output cap (Twilio accepted-media limit is 500 KB)
-    CLIP_SECONDS=80          clip length when the full song can't fit
-    AUDIO_KBPS=48            mp3 CBR bitrate (mono)
-    SAMPLE_RATE=44100        output sample rate ('' = keep source)
+    AUDIO_MODE=full          'full' = whole song at fitting bitrate; 'clip' = excerpt
+    CLIP_SECONDS=80          clip length in clip mode
+    AUDIO_KBPS=48            mp3 CBR bitrate ceiling (mono)
+    SAMPLE_RATE=             output sample rate ('' = auto per bitrate)
     MAX_DURATION_S=1200      skip absurd results (10-hour loops etc.)
     FETCH_TIMEOUT_S=85       total budget per /prepare (Render/Cloudflare kills ~100s)
     FILE_TTL_S=21600         delete served files after 6h
@@ -62,9 +66,10 @@ def _int(name, default):
 
 FILES_DIR = Path(os.environ.get("FILES_DIR", "/tmp/songs"))
 MAX_MEDIA_BYTES = _int("MAX_MEDIA_BYTES", 470_000)
+AUDIO_MODE = os.environ.get("AUDIO_MODE", "full").strip().lower()
 CLIP_SECONDS = _int("CLIP_SECONDS", 80)
 AUDIO_KBPS = _int("AUDIO_KBPS", 48)
-SAMPLE_RATE = os.environ.get("SAMPLE_RATE", "44100")
+SAMPLE_RATE = os.environ.get("SAMPLE_RATE", "")
 MAX_DURATION_S = _int("MAX_DURATION_S", 1200)
 FETCH_TIMEOUT_S = _int("FETCH_TIMEOUT_S", 85)
 FILE_TTL_S = _int("FILE_TTL_S", 6 * 3600)
@@ -207,26 +212,48 @@ def _probe_duration(path: str) -> float:
 
 
 def _encode_mp3(src: str, dst: Path, duration: float) -> dict:
-    """Clip + transcode to mono MP3 that fits MAX_MEDIA_BYTES."""
-    kbps = AUDIO_KBPS
-    # full song if it fits at the configured bitrate, else clip
-    full_fits = duration > 0 and (duration * kbps * 1000 / 8) <= MAX_MEDIA_BYTES * 0.94
-    clip = None if full_fits else min(
-        CLIP_SECONDS, int(MAX_MEDIA_BYTES * 0.94 * 8 / (kbps * 1000))
-    )
-    for attempt_kbps in (kbps, max(24, int(kbps * 0.75))):
-        cmd = ["ffmpeg", "-v", "error", "-y", "-i", src]
-        if clip:
-            cmd += ["-t", str(clip)]
-        cmd += ["-vn", "-ac", "1", "-codec:a", "libmp3lame", "-b:a", f"{attempt_kbps}k"]
-        if SAMPLE_RATE:
-            cmd += ["-ar", SAMPLE_RATE]
-        cmd += ["-id3v2_version", "3", str(dst)]
+    """Transcode to mono MP3 that fits MAX_MEDIA_BYTES.
+
+    full mode: whole song, bitrate = what the cap allows (floor 8 kbps, ceiling
+    AUDIO_KBPS). Only songs too long for even 8 kbps get truncated.
+    clip mode: first CLIP_SECONDS at AUDIO_KBPS.
+    """
+    budget_bits = MAX_MEDIA_BYTES * 0.94 * 8
+    VALID = [64, 56, 48, 40, 32, 24, 16, 8]  # LAME rounds to this ladder; snap DOWN
+
+    def snap(k: int) -> int:
+        return next((v for v in VALID if k >= v), 8)
+
+    if AUDIO_MODE == "clip":
+        k0 = snap(AUDIO_KBPS)
+    else:  # full (default): bitrate that fits the whole song, capped at AUDIO_KBPS
+        raw = int(budget_bits / (max(duration, 1.0) * 1000)) if duration else AUDIO_KBPS
+        k0 = snap(min(AUDIO_KBPS, raw))
+    ladder = [k0]
+    if k0 in VALID and VALID.index(k0) + 1 < len(VALID):
+        ladder.append(VALID[VALID.index(k0) + 1])
+    if ladder[-1] != 8:
+        ladder.append(8)
+
+    for attempt_kbps in ladder:
+        # ALWAYS bound the encode length so a wrong probed duration can't
+        # produce an oversized file. secs == fit-limit at this bitrate.
+        secs = int(budget_bits / (attempt_kbps * 1000))
+        if AUDIO_MODE == "clip":
+            secs = min(secs, CLIP_SECONDS)
+        ar = SAMPLE_RATE or ("44100" if attempt_kbps >= 32 else
+                             "22050" if attempt_kbps >= 16 else "16000")
+        cmd = ["ffmpeg", "-v", "error", "-y", "-i", src, "-t", str(secs),
+               "-vn", "-ac", "1", "-codec:a", "libmp3lame",
+               "-b:a", f"{attempt_kbps}k", "-ar", ar,
+               "-id3v2_version", "3", str(dst)]
         subprocess.run(cmd, check=True, timeout=120)
         size = dst.stat().st_size
         if size <= MAX_MEDIA_BYTES:
-            return {"bytes": size, "clipped": bool(clip), "clip_seconds": clip,
-                    "kbps": attempt_kbps}
+            truncated = bool(duration and duration > secs + 0.5)
+            return {"bytes": size, "clipped": truncated,
+                    "clip_seconds": secs if truncated else None,
+                    "kbps": attempt_kbps, "mode": AUDIO_MODE}
         log.warning("encode too big (%s bytes) at %sk, retrying lower", size, attempt_kbps)
     raise RuntimeError(f"encoded file still over {MAX_MEDIA_BYTES} bytes")
 
@@ -340,6 +367,7 @@ async def healthz():
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "deno": shutil.which("deno") is not None,
             "cookies": bool(COOKIES_FILE and Path(COOKIES_FILE).exists()),
+            "audio_mode": AUDIO_MODE,
             "files": len(list(FILES_DIR.glob("*.mp3"))), "mock": MOCK}
 
 
@@ -364,5 +392,5 @@ async def _cleanup_loop():
 @app.on_event("startup")
 async def _startup():
     asyncio.get_running_loop().create_task(_cleanup_loop())
-    log.info("songserver3 up. files=%s max=%sB clip=%ss %skbps mock=%s",
-             FILES_DIR, MAX_MEDIA_BYTES, CLIP_SECONDS, AUDIO_KBPS, MOCK)
+    log.info("songserver3 up. files=%s max=%sB mode=%s clip=%ss kbps<=%s mock=%s",
+             FILES_DIR, MAX_MEDIA_BYTES, AUDIO_MODE, CLIP_SECONDS, AUDIO_KBPS, MOCK)
