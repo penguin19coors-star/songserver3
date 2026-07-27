@@ -85,27 +85,36 @@ FILES_DIR.mkdir(parents=True, exist_ok=True)
 # here in Python (more tolerant of whitespace/newlines than the shell entrypoint,
 # and self-heals if the env var was pasted with wrapping). Diagnostics captured
 # for /healthz — never the cookie values, only lengths and outcomes.
-_COOKIE_DIAG = {"b64_present": False, "b64_len": 0, "decoded_bytes": 0,
+_COOKIE_DIAG = {"present": False, "len": 0, "written_bytes": 0,
                 "source": None, "error": None}
 if not COOKIES_FILE:
-    _b64 = os.environ.get("YTDLP_COOKIES_B64", "")
-    _COOKIE_DIAG["b64_present"] = bool(_b64)
-    _COOKIE_DIAG["b64_len"] = len(_b64)
-    if _b64:
+    # YTDLP_COOKIES_B64 may hold EITHER base64 OR the raw Netscape cookies.txt
+    # (users paste whichever). Try both; pick whichever yields a real cookie jar
+    # (tab-delimited rows mentioning youtube). Robust to paste wrapping/format.
+    _val = os.environ.get("YTDLP_COOKIES_B64", "")
+    _COOKIE_DIAG["present"] = bool(_val)
+    _COOKIE_DIAG["len"] = len(_val)
+    if _val:
+        _cands = [("raw", _val.encode("utf-8", "replace"))]
         try:
             import base64 as _b64mod
-            # strip whitespace/newlines a paste may have introduced, fix padding
-            _clean = "".join(_b64.split())
-            _raw = _b64mod.b64decode(_clean + "=" * (-len(_clean) % 4))
-            _dst = Path("/tmp/cookies.txt")
-            _dst.write_bytes(_raw)
-            if _raw and b"\t" in _raw:  # looks like a Netscape cookie jar
-                COOKIES_FILE = str(_dst)
-                _COOKIE_DIAG.update(decoded_bytes=len(_raw), source="b64_python")
-            else:
-                _COOKIE_DIAG["error"] = "decoded but not a tab-delimited cookie file"
+            _clean = "".join(_val.split())  # drop whitespace/newlines
+            _cands.append(("base64", _b64mod.b64decode(_clean + "=" * (-len(_clean) % 4))))
         except Exception as _e:  # noqa: BLE001
-            _COOKIE_DIAG["error"] = f"{type(_e).__name__}: {str(_e)[:120]}"
+            _COOKIE_DIAG["error"] = f"b64_decode: {type(_e).__name__}"
+        _chosen = None
+        for _name, _data in _cands:
+            if _data and b"\t" in _data and b"youtube" in _data.lower():
+                _chosen = (_name, _data)
+                break
+        if _chosen:
+            Path("/tmp/cookies.txt").write_bytes(_chosen[1])
+            COOKIES_FILE = "/tmp/cookies.txt"
+            _COOKIE_DIAG.update(written_bytes=len(_chosen[1]), source=_chosen[0], error=None)
+        else:
+            _COOKIE_DIAG["error"] = ("no youtube cookie jar found; if you pasted raw "
+                                     "cookies the tabs may have been lost — paste the "
+                                     "base64 file contents instead")
 elif Path(COOKIES_FILE).exists():
     _COOKIE_DIAG["source"] = "cookies_file_env"
 
