@@ -81,6 +81,34 @@ MOCK = os.environ.get("SONGSERVER_MOCK", "") == "1"
 
 FILES_DIR.mkdir(parents=True, exist_ok=True)
 
+# Cookies: prefer an explicit COOKIES_FILE; otherwise decode YTDLP_COOKIES_B64
+# here in Python (more tolerant of whitespace/newlines than the shell entrypoint,
+# and self-heals if the env var was pasted with wrapping). Diagnostics captured
+# for /healthz — never the cookie values, only lengths and outcomes.
+_COOKIE_DIAG = {"b64_present": False, "b64_len": 0, "decoded_bytes": 0,
+                "source": None, "error": None}
+if not COOKIES_FILE:
+    _b64 = os.environ.get("YTDLP_COOKIES_B64", "")
+    _COOKIE_DIAG["b64_present"] = bool(_b64)
+    _COOKIE_DIAG["b64_len"] = len(_b64)
+    if _b64:
+        try:
+            import base64 as _b64mod
+            # strip whitespace/newlines a paste may have introduced, fix padding
+            _clean = "".join(_b64.split())
+            _raw = _b64mod.b64decode(_clean + "=" * (-len(_clean) % 4))
+            _dst = Path("/tmp/cookies.txt")
+            _dst.write_bytes(_raw)
+            if _raw and b"\t" in _raw:  # looks like a Netscape cookie jar
+                COOKIES_FILE = str(_dst)
+                _COOKIE_DIAG.update(decoded_bytes=len(_raw), source="b64_python")
+            else:
+                _COOKIE_DIAG["error"] = "decoded but not a tab-delimited cookie file"
+        except Exception as _e:  # noqa: BLE001
+            _COOKIE_DIAG["error"] = f"{type(_e).__name__}: {str(_e)[:120]}"
+elif Path(COOKIES_FILE).exists():
+    _COOKIE_DIAG["source"] = "cookies_file_env"
+
 app = FastAPI(title="songserver3")
 _sem = asyncio.Semaphore(MAX_CONCURRENT)
 _inflight: dict[str, asyncio.Future] = {}
@@ -367,6 +395,7 @@ async def healthz():
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "deno": shutil.which("deno") is not None,
             "cookies": bool(COOKIES_FILE and Path(COOKIES_FILE).exists()),
+            "cookie_diag": _COOKIE_DIAG,
             "audio_mode": AUDIO_MODE,
             "files": len(list(FILES_DIR.glob("*.mp3"))), "mock": MOCK}
 
