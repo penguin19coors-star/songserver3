@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -52,7 +53,18 @@ def music(monkeypatch):
         def do_GET(self):
             state["asked"].append(self.path)
             if self.path.startswith("/files/"):
-                body, code = state["file"], 200
+                body, code = state["file"], state.get("file_status", 200)
+                if state.get("drip"):  # never stops for long, never gets done
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    try:
+                        for n in range(100):
+                            self.wfile.write(body[n * 100:n * 100 + 100])
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+                    return
                 if state.get("cut"):  # announces everything, sends a tenth, hangs up
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -108,6 +120,7 @@ def test_song_from_the_music_server_is_a_sendable_mp3(music, clean, monkeypatch,
 
 
 def test_a_repeat_is_not_asked_for_again(music):
+    assert client.get("/healthz").json()["music_server"] is True
     prepare(), prepare()
     assert len([p for p in music["asked"] if p.startswith("/prepare")]) == 1
 
@@ -145,12 +158,40 @@ def test_trouble_falls_back_to_youtube_and_the_old_failure_answer(music, clean, 
 @pytest.mark.parametrize("trouble,asks", [
     ({"answer": {"ok": False, "error": "prepare_busy"}}, 1), ({"answer": {"ok": False, "error": "rate_limited"}}, 1),
     ({"answer": {"ok": False, "error": "prepare_timeout"}}, 1), ({"answer": b"<html>"}, 1), ({"status": 503}, 1),
-    ({"status": 429}, 1), ({"answer": {"ok": False, "error": "no_results"}}, 2),
+    ({"status": 429}, 1), ({"file_status": 503}, 1), ({"cut": True}, 1), ({"file": b""}, 1),
+    ({"answer": {"ok": False, "error": "no_results"}}, 2),
     ({"answer": {"ok": True, "stream": "https://x.test/listen?v=a"}}, 2)])
 def test_a_server_in_trouble_is_left_alone_but_a_missing_song_is_not_trouble(music, clean, trouble, asks):
     music.update(trouble)
     prepare("song 1"), prepare("song 2")
-    assert len(music["asked"]) == asks and len(clean) == 4
+    assert len([p for p in music["asked"] if p.startswith("/prepare")]) == asks and len(clean) == 4
+
+
+def test_a_redirect_is_never_followed(music, clean):
+    music["status"] = 302
+    assert prepare().json()["data"]["url"] == ""
+    assert not [p for p in music["asked"] if p.startswith("/files")]
+
+
+def test_a_file_that_drips_in_stops_at_the_deadline(music, clean, monkeypatch):
+    monkeypatch.setattr(server, "MUSIC_TIMEOUT_S", -9)  # deadline: 1 s from now
+    real = server._http.open
+    monkeypatch.setattr(server._http, "open", lambda url, timeout: real(url, timeout=5))
+    music["drip"] = True
+    began = time.monotonic()
+    assert prepare().json()["data"]["url"] == "" and time.monotonic() - began < 3
+
+
+def test_a_half_fetched_file_is_gone_before_youtube_is_tried(music, monkeypatch):
+    left = []
+
+    class Look:
+        def __init__(self, opts):
+            left.extend(os.listdir(opts["paths"]["home"]))
+            raise RuntimeError(BOT)
+    monkeypatch.setattr(server.yt_dlp, "YoutubeDL", Look)
+    music["cut"] = True
+    assert prepare().json()["data"]["url"] == "" and left == []
 
 
 def test_the_waits_fit_in_the_whole_budget():

@@ -222,7 +222,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
+class _NoSongThere(Exception):
+    """The music server works but has no song for this request."""
+
+
 _http = urllib.request.build_opener(_NoRedirect)
+_http.addheaders = [("User-Agent", "songserver3")]
 _music_asks: deque[float] = deque()  # when the music server was asked, last hour
 _music_lock = threading.Lock()
 _music_rest = [0.0]  # don't ask before this moment (time.monotonic)
@@ -241,40 +246,32 @@ def _music_allowed() -> bool:
         return True
 
 
-def _music_pause() -> None:
-    """It can't serve songs now: the next customers go straight to YouTube here."""
-    _music_rest[0] = time.monotonic() + MUSIC_REST_S
-
-
 def _from_music_server(query: str, tmpdir: str) -> dict:
-    """The song from the phone line's song server. Raises when it has none to give."""
+    """The song from the phone line's song server.
+
+    Raises _NoSongThere when it has none; anything else raised means trouble there.
+    """
     if not _music_allowed():
-        raise RuntimeError("not asked: hourly limit, or it had trouble just now")
+        raise _NoSongThere("not asked: hourly limit, or it had trouble just now")
     deadline = time.monotonic() + MUSIC_TIMEOUT_S + 10
     # stream=1 as the phone line asks: for a recording over 15 minutes it then names a
     # stream and warms it up for at most 45 s (never on its last free place), instead of
     # downloading the first half hour for nobody.
     ask = f"{MUSIC_SERVER_URL}/prepare?{urllib.parse.urlencode({'q': query, 'stream': '1'})}"
-    try:
-        with _http.open(ask, timeout=MUSIC_TIMEOUT_S) as resp:
-            raw = resp.read(65536)
-    except OSError:  # down, hanging, or an HTTP error
-        _music_pause()
-        raise
-    try:
-        body = json.loads(raw)
-    except ValueError:
-        body = None
-    if not isinstance(body, dict) or body.get("ok") is not True:
-        if not isinstance(body, dict) or body.get("error") != "no_results":
-            _music_pause()  # busy, too slow, or YouTube refuses it
+    with _http.open(ask, timeout=MUSIC_TIMEOUT_S) as resp:
+        body = json.loads(resp.read(65536))
+    if isinstance(body, dict) and body.get("error") == "no_results":
+        raise _NoSongThere("answered no_results")
+    if not isinstance(body, dict) or body.get("ok") is not True:  # busy, too slow, or YouTube refuses it
         raise RuntimeError(f"answered {str(body.get('error') if isinstance(body, dict) else 'nonsense')[:40]}")
+    if body.get("stream") or body.get("parts"):
+        raise _NoSongThere("a long recording, not one whole song")
     url = str(body.get("url") or "")
-    if body.get("parts") or not url.startswith(f"{MUSIC_SERVER_URL}/files/"):
-        raise RuntimeError("not one whole song")  # a long recording: a stream or parts
+    if not url.startswith(f"{MUSIC_SERVER_URL}/files/"):
+        raise RuntimeError("link to another place")
     dst, size = Path(tmpdir) / "music-server-audio", 0
     with _http.open(url, timeout=10) as resp, dst.open("wb") as out:
-        while chunk := resp.read(65536):
+        while chunk := resp.read1(65536):  # read1: returns what has come, so the deadline holds
             size += len(chunk)
             if size > MAX_SOURCE_BYTES or time.monotonic() > deadline:
                 raise RuntimeError("file too large or too slow")
@@ -303,6 +300,8 @@ def _search_and_download(query: str, tmpdir: str) -> dict:
         try:
             return _from_music_server(query, tmpdir)
         except Exception as exc:  # noqa: BLE001
+            if not isinstance(exc, _NoSongThere):
+                _music_rest[0] = time.monotonic() + MUSIC_REST_S  # the next customers skip it
             log.warning("no song from the music server, trying YouTube here: %s", str(exc)[:180])
             (Path(tmpdir) / "music-server-audio").unlink(missing_ok=True)
 
