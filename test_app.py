@@ -30,6 +30,7 @@ SONG = wav(200)
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
     server._music_asks.clear()
+    server._music_rest[0] = 0.0
     monkeypatch.setattr(server, "MOCK", False)
     for p in server.FILES_DIR.glob("*"):
         p.unlink()
@@ -52,6 +53,15 @@ def music(monkeypatch):
             state["asked"].append(self.path)
             if self.path.startswith("/files/"):
                 body, code = state["file"], 200
+                if state.get("cut"):  # announces everything, sends a tenth, hangs up
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body[:len(body) // 10])
+                    return
+            elif state.get("hang"):
+                state["hang"].wait(20)
+                return
             elif state["status"] in (301, 302):
                 self.send_response(state["status"])
                 self.send_header("Location", base + "/files/x.wav")
@@ -88,7 +98,7 @@ def test_song_from_the_music_server_is_a_sendable_mp3(music, clean, monkeypatch,
     monkeypatch.setattr(server, "CLIP_SECONDS", 90)
     data = prepare().json()["data"]
     assert data["url"].startswith("https://songs.test/files/") and data["url"].endswith(".mp3")
-    assert music["asked"][0] == "/prepare?q=Amazing+Grace+%26+more" and clean == []
+    assert music["asked"][0] == "/prepare?q=Amazing+Grace+%26+more&stream=1" and clean == []
     r = client.get(data["url"])
     assert r.headers["content-type"] == "audio/mpeg" and 0 < len(r.content) <= server.MAX_MEDIA_BYTES
     out = tmp_path / "a.mp3"
@@ -105,6 +115,8 @@ def test_a_repeat_is_not_asked_for_again(music):
 TROUBLE = {
     "refused": {"answer": {"ok": False, "error": "no_results"}},
     "long recording in parts": {"parts": 4},
+    "long recording as a stream": {"answer": {"ok": True, "stream": "https://x.test/listen?v=a", "duration": 3000}},
+    "file cut short": {"cut": True},
     "link to another host": {"answer": {"ok": True, "url": "https://elsewhere.test/files/x.wav"}},
     "link that only looks right": {"look": True},
     "not json": {"answer": b"<html>"},
@@ -138,6 +150,20 @@ def test_too_big_a_file_is_dropped(music, clean, monkeypatch):
 def test_server_that_is_down_falls_back(clean, monkeypatch):
     monkeypatch.setattr(server, "MUSIC_SERVER_URL", "http://127.0.0.1:9")
     assert prepare().json()["data"]["url"] == "" and len(clean) == 2
+
+
+def test_server_that_hangs_costs_one_customer_the_wait(music, clean, monkeypatch):
+    monkeypatch.setattr(server, "MUSIC_TIMEOUT_S", 1)
+    music["hang"] = threading.Event()
+    try:
+        assert prepare("song 1").json()["data"]["url"] == ""
+        assert prepare("song 2").json()["data"]["url"] == ""
+        assert len(music["asked"]) == 1 and len(clean) == 4  # the second went straight to YouTube
+    finally:
+        music["hang"].set()
+    music["hang"] = None
+    server._music_rest[0] -= server.MUSIC_REST_S  # five minutes later it is asked again
+    assert prepare("song 3").json()["data"]["url"]
 
 
 def test_hourly_limit_protects_the_phone_line(music, clean, monkeypatch):

@@ -93,6 +93,7 @@ if MUSIC_SERVER_URL and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", MUSIC
     MUSIC_SERVER_URL = ""
 MUSIC_TIMEOUT_S = _int("MUSIC_TIMEOUT_S", 42)
 MUSIC_MAX_PER_HOUR = _int("MUSIC_MAX_PER_HOUR", 20)
+MUSIC_REST_S = 300  # leave it alone this long after it didn't answer
 MAX_SOURCE_BYTES = 60_000_000
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
 EXTRACTOR_ARGS_RAW = os.environ.get("YTDLP_EXTRACTOR_ARGS", "")
@@ -222,11 +223,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _http = urllib.request.build_opener(_NoRedirect)
 _music_asks: deque[float] = deque()  # when the music server was asked, last hour
 _music_lock = threading.Lock()
+_music_rest = [0.0]  # don't ask before this moment: it didn't answer
 
 
 def _music_allowed() -> bool:
     now = time.monotonic()
     with _music_lock:
+        if now < _music_rest[0]:
+            return False
         while _music_asks and now - _music_asks[0] >= 3600:
             _music_asks.popleft()
         if len(_music_asks) >= MUSIC_MAX_PER_HOUR:
@@ -238,16 +242,25 @@ def _music_allowed() -> bool:
 def _from_music_server(query: str, tmpdir: str) -> dict:
     """The song from the phone line's song server. Raises when it has none to give."""
     if not _music_allowed():
-        raise RuntimeError("hourly limit reached")
+        raise RuntimeError("not asked: hourly limit, or it didn't answer just now")
     deadline = time.monotonic() + MUSIC_TIMEOUT_S + 10
-    ask = f"{MUSIC_SERVER_URL}/prepare?{urllib.parse.urlencode({'q': query})}"
-    with _http.open(ask, timeout=MUSIC_TIMEOUT_S) as resp:
-        body = json.loads(resp.read(65536))
+    # stream=1 as the phone line asks: for a recording over 15 minutes it then only
+    # names a stream, instead of downloading the first half hour for nobody.
+    ask = f"{MUSIC_SERVER_URL}/prepare?{urllib.parse.urlencode({'q': query, 'stream': '1'})}"
+    try:
+        with _http.open(ask, timeout=MUSIC_TIMEOUT_S) as resp:
+            raw = resp.read(65536)
+    except urllib.error.HTTPError:
+        raise
+    except OSError:  # down or hanging: the next customers shouldn't wait for it too
+        _music_rest[0] = time.monotonic() + MUSIC_REST_S
+        raise
+    body = json.loads(raw)
     if not isinstance(body, dict) or body.get("ok") is not True:
         raise RuntimeError(f"answered {str(body.get('error') if isinstance(body, dict) else 'nonsense')[:40]}")
     url = str(body.get("url") or "")
     if body.get("parts") or not url.startswith(f"{MUSIC_SERVER_URL}/files/"):
-        raise RuntimeError("not one whole song")  # a long recording cut in parts
+        raise RuntimeError("not one whole song")  # a long recording: a stream or parts
     dst, size = Path(tmpdir) / "music-server-audio", 0
     with _http.open(url, timeout=10) as resp, dst.open("wb") as out:
         while chunk := resp.read(65536):
@@ -255,6 +268,8 @@ def _from_music_server(query: str, tmpdir: str) -> dict:
             if size > MAX_SOURCE_BYTES or time.monotonic() > deadline:
                 raise RuntimeError("file too large or too slow")
             out.write(chunk)
+        if resp.length:  # http.client ends a cut connection without an error
+            raise RuntimeError("file cut short")
     if _probe_duration(str(dst)) <= 0:
         raise RuntimeError("file is not audio")
     log.info("got the song from the music server (%s bytes)", size)

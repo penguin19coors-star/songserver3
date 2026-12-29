@@ -69,7 +69,9 @@ no song, this server tries YouTube itself as before.
 
 - Its files are filtered for phone calls (8 kHz), so songs sound duller.
 - At most `MUSIC_MAX_PER_HOUR` asks an hour and `MAX_CONCURRENT` at a time, so
-  text requests can't use up the YouTube access phone callers need.
+  text requests can't use up the YouTube access phone callers need. If it
+  doesn't answer, it is left alone for 5 minutes.
+- Recordings over 15 minutes are not taken from it.
 - **Undo:** remove the variable and redeploy. No code change is needed.
 
 ## Env knobs
