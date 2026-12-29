@@ -167,6 +167,31 @@ def test_a_server_in_trouble_is_left_alone_but_a_missing_song_is_not_trouble(mus
     assert len([p for p in music["asked"] if p.startswith("/prepare")]) == asks and len(clean) == 4
 
 
+@pytest.mark.parametrize("path", ["/files/x.wav", "/other/x.wav"])
+def test_only_the_music_servers_own_files_are_fetched(music, clean, path):
+    fetched = []
+
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            fetched.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(SONG)))
+            self.end_headers()
+            self.wfile.write(SONG)
+
+        def log_message(self, *a):
+            pass
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:  # a good song, but on another server, or not under /files/
+        base = f"http://127.0.0.1:{httpd.server_port}" if path.startswith("/files/") else music["base"]
+        music["answer"] = {"ok": True, "url": base + path}
+        assert prepare().json()["data"]["url"] == ""
+    finally:
+        httpd.shutdown()
+    assert fetched == [] and len(music["asked"]) == 1
+
+
 def test_a_redirect_is_never_followed(music, clean):
     music["status"] = 302
     assert prepare().json()["data"]["url"] == ""
@@ -211,8 +236,9 @@ def test_server_that_is_down_falls_back(clean, monkeypatch):
 def test_server_that_hangs_costs_one_customer_the_wait(music, clean, monkeypatch):
     monkeypatch.setattr(server, "MUSIC_TIMEOUT_S", 1)
     music["hang"] = threading.Event()
+    began = time.monotonic()
     try:
-        assert prepare("song 1").json()["data"]["url"] == ""
+        assert prepare("song 1").json()["data"]["url"] == "" and time.monotonic() - began < 5
         assert prepare("song 2").json()["data"]["url"] == ""
         assert len(music["asked"]) == 1 and len(clean) == 4  # the second went straight to YouTube
     finally:
