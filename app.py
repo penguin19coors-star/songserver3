@@ -36,9 +36,11 @@ Env knobs (all optional):
                              asked for there first, and this server's own yt-dlp is only
                              the second try. Empty (default): own yt-dlp only.
                              Its files are made for phone calls (8 kHz), so they sound duller
-    MUSIC_TIMEOUT_S=42       how long to wait for its answer (its own limit is 37.5s)
-    MUSIC_MAX_PER_HOUR=20    asks at most this often, so text requests can't use up
-                             the YouTube access that phone callers need
+    MUSIC_TIMEOUT_S=50       how long to wait for its answer. It usually takes 10-25s, but
+                             may search and then download for up to 37.5s each. The rest of
+                             FETCH_TIMEOUT_S is what this server's own try has left
+    MUSIC_MAX_PER_HOUR=20    asks at most this often, to leave phone callers the
+                             YouTube access and download places they share with it
     PUBLIC_BASE_URL=         override link host (default: derived from request)
     COOKIES_FILE=            netscape cookies.txt (entrypoint sets it from YTDLP_COOKIES_B64)
     YTDLP_EXTRACTOR_ARGS=    e.g. "youtube:player_client=android_vr,tv" (debug override)
@@ -87,13 +89,13 @@ FETCH_TIMEOUT_S = _int("FETCH_TIMEOUT_S", 85)
 FILE_TTL_S = _int("FILE_TTL_S", 6 * 3600)
 MAX_CONCURRENT = _int("MAX_CONCURRENT", 1)
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
-MUSIC_SERVER_URL = os.environ.get("MUSIC_SERVER_URL", "").strip().rstrip("/")
+MUSIC_SERVER_URL = os.environ.get("MUSIC_SERVER_URL", "").strip().lower().rstrip("/").removesuffix(":443")
 if MUSIC_SERVER_URL and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", MUSIC_SERVER_URL):
     log.error("MUSIC_SERVER_URL ignored (must be https://host)")
     MUSIC_SERVER_URL = ""
-MUSIC_TIMEOUT_S = _int("MUSIC_TIMEOUT_S", 42)
+MUSIC_TIMEOUT_S = _int("MUSIC_TIMEOUT_S", 50)
 MUSIC_MAX_PER_HOUR = _int("MUSIC_MAX_PER_HOUR", 20)
-MUSIC_REST_S = 300  # leave it alone this long after it didn't answer
+MUSIC_REST_S = 120  # leave it alone this long after it was down, slow, busy or blocked
 MAX_SOURCE_BYTES = 60_000_000
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
 EXTRACTOR_ARGS_RAW = os.environ.get("YTDLP_EXTRACTOR_ARGS", "")
@@ -223,7 +225,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _http = urllib.request.build_opener(_NoRedirect)
 _music_asks: deque[float] = deque()  # when the music server was asked, last hour
 _music_lock = threading.Lock()
-_music_rest = [0.0]  # don't ask before this moment: it didn't answer
+_music_rest = [0.0]  # don't ask before this moment (time.monotonic)
 
 
 def _music_allowed() -> bool:
@@ -239,24 +241,33 @@ def _music_allowed() -> bool:
         return True
 
 
+def _music_pause() -> None:
+    """It can't serve songs now: the next customers go straight to YouTube here."""
+    _music_rest[0] = time.monotonic() + MUSIC_REST_S
+
+
 def _from_music_server(query: str, tmpdir: str) -> dict:
     """The song from the phone line's song server. Raises when it has none to give."""
     if not _music_allowed():
-        raise RuntimeError("not asked: hourly limit, or it didn't answer just now")
+        raise RuntimeError("not asked: hourly limit, or it had trouble just now")
     deadline = time.monotonic() + MUSIC_TIMEOUT_S + 10
-    # stream=1 as the phone line asks: for a recording over 15 minutes it then only
-    # names a stream, instead of downloading the first half hour for nobody.
+    # stream=1 as the phone line asks: for a recording over 15 minutes it then names a
+    # stream and warms it up for at most 45 s (never on its last free place), instead of
+    # downloading the first half hour for nobody.
     ask = f"{MUSIC_SERVER_URL}/prepare?{urllib.parse.urlencode({'q': query, 'stream': '1'})}"
     try:
         with _http.open(ask, timeout=MUSIC_TIMEOUT_S) as resp:
             raw = resp.read(65536)
-    except urllib.error.HTTPError:
+    except OSError:  # down, hanging, or an HTTP error
+        _music_pause()
         raise
-    except OSError:  # down or hanging: the next customers shouldn't wait for it too
-        _music_rest[0] = time.monotonic() + MUSIC_REST_S
-        raise
-    body = json.loads(raw)
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
     if not isinstance(body, dict) or body.get("ok") is not True:
+        if not isinstance(body, dict) or body.get("error") != "no_results":
+            _music_pause()  # busy, too slow, or YouTube refuses it
         raise RuntimeError(f"answered {str(body.get('error') if isinstance(body, dict) else 'nonsense')[:40]}")
     url = str(body.get("url") or "")
     if body.get("parts") or not url.startswith(f"{MUSIC_SERVER_URL}/files/"):

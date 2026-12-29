@@ -142,6 +142,21 @@ def test_trouble_falls_back_to_youtube_and_the_old_failure_answer(music, clean, 
     assert len(clean) == 2
 
 
+@pytest.mark.parametrize("trouble,asks", [
+    ({"answer": {"ok": False, "error": "prepare_busy"}}, 1), ({"answer": {"ok": False, "error": "rate_limited"}}, 1),
+    ({"answer": {"ok": False, "error": "prepare_timeout"}}, 1), ({"answer": b"<html>"}, 1), ({"status": 503}, 1),
+    ({"status": 429}, 1), ({"answer": {"ok": False, "error": "no_results"}}, 2),
+    ({"answer": {"ok": True, "stream": "https://x.test/listen?v=a"}}, 2)])
+def test_a_server_in_trouble_is_left_alone_but_a_missing_song_is_not_trouble(music, clean, trouble, asks):
+    music.update(trouble)
+    prepare("song 1"), prepare("song 2")
+    assert len(music["asked"]) == asks and len(clean) == 4
+
+
+def test_the_waits_fit_in_the_whole_budget():
+    assert server.MUSIC_TIMEOUT_S + 10 + 20 <= server.FETCH_TIMEOUT_S
+
+
 def test_too_big_a_file_is_dropped(music, clean, monkeypatch):
     monkeypatch.setattr(server, "MAX_SOURCE_BYTES", 100_000)
     assert prepare().json()["data"]["url"] == "" and len(clean) == 2
@@ -162,7 +177,7 @@ def test_server_that_hangs_costs_one_customer_the_wait(music, clean, monkeypatch
     finally:
         music["hang"].set()
     music["hang"] = None
-    server._music_rest[0] -= server.MUSIC_REST_S  # five minutes later it is asked again
+    server._music_rest[0] -= server.MUSIC_REST_S  # later it is asked again
     assert prepare("song 3").json()["data"]["url"]
 
 
@@ -184,6 +199,7 @@ def test_nothing_changes_until_the_variable_is_set(clean, monkeypatch):
 
 
 @pytest.mark.parametrize("value,kept", [("https://music.test/", "https://music.test"), ("http://music.test", ""),
+                                        ("https://Music.Test:443", "https://music.test"),
                                         ("https://music.test/path", ""), ("https://a@b.test", ""), ("junk", "")])
 def test_only_a_plain_https_address_is_used(value, kept):
     out = subprocess.run(["python", "-c", "import app; print('URL=' + app.MUSIC_SERVER_URL)"],

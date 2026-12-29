@@ -68,10 +68,12 @@ server first, so its YouTube cookies are the only ones to look after. If it has
 no song, this server tries YouTube itself as before.
 
 - Its files are filtered for phone calls (8 kHz), so songs sound duller.
-- At most `MUSIC_MAX_PER_HOUR` asks an hour and `MAX_CONCURRENT` at a time, so
-  text requests can't use up the YouTube access phone callers need. If it
-  doesn't answer, it is left alone for 5 minutes.
-- Recordings over 15 minutes are not taken from it.
+- It shares its YouTube access and download places with phone callers, so it is
+  asked at most `MUSIC_MAX_PER_HOUR` times an hour, for one song at a time. When
+  it is down, busy, slow or blocked, it is left alone for 2 minutes.
+- Recordings over 15 minutes are not taken from it. Asking for one still makes
+  it warm up a stream for up to 45 seconds.
+- Songs fetched for texts stay in its library, also after an undo here.
 - **Undo:** remove the variable and redeploy. No code change is needed.
 
 ## Env knobs
@@ -86,7 +88,7 @@ no song, this server tries YouTube itself as before.
 | `FETCH_TIMEOUT_S` | 85 | per-request budget (proxy kills ~100 s) |
 | `FILE_TTL_S` | 21600 | served files deleted after 6 h (re-request re-creates) |
 | `MUSIC_SERVER_URL` | — | song server asked first, see above; empty = own yt-dlp only |
-| `MUSIC_TIMEOUT_S` | 42 | how long to wait for its answer |
+| `MUSIC_TIMEOUT_S` | 50 | how long to wait for its answer |
 | `MUSIC_MAX_PER_HOUR` | 20 | most asks to it in any hour |
 | `YTDLP_COOKIES_B64` | — | base64 cookies.txt (throwaway account) |
 | `YTDLP_EXTRACTOR_ARGS` | — | e.g. `youtube:player_client=android_vr,tv` |
