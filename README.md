@@ -61,6 +61,17 @@ The service already retries with the PO-token-free client chain
 breaks stale versions fast, so redeploy/restart is also the first fix to try.
 Set `YTDLP_PRE=--pre` to ride the nightly channel if stable lags a breakage.
 
+## Songs from the phone line's server
+
+Set `MUSIC_SERVER_URL` (https address, no path) to ask the phone line's song
+server first, so its YouTube cookies are the only ones to look after. If it has
+no song, this server tries YouTube itself as before.
+
+- Its files are filtered for phone calls (8 kHz), so songs sound duller.
+- At most `MUSIC_MAX_PER_HOUR` asks an hour and `MAX_CONCURRENT` at a time, so
+  text requests can't use up the YouTube access phone callers need.
+- **Undo:** remove the variable and redeploy. No code change is needed.
+
 ## Env knobs
 
 | var | default | meaning |
@@ -72,6 +83,9 @@ Set `YTDLP_PRE=--pre` to ride the nightly channel if stable lags a breakage.
 | `MAX_DURATION_S` | 1200 | reject search results longer than this |
 | `FETCH_TIMEOUT_S` | 85 | per-request budget (proxy kills ~100 s) |
 | `FILE_TTL_S` | 21600 | served files deleted after 6 h (re-request re-creates) |
+| `MUSIC_SERVER_URL` | — | song server asked first, see above; empty = own yt-dlp only |
+| `MUSIC_TIMEOUT_S` | 42 | how long to wait for its answer |
+| `MUSIC_MAX_PER_HOUR` | 20 | most asks to it in any hour |
 | `YTDLP_COOKIES_B64` | — | base64 cookies.txt (throwaway account) |
 | `YTDLP_EXTRACTOR_ARGS` | — | e.g. `youtube:player_client=android_vr,tv` |
 | `SONGSERVER_MOCK` | — | `1` = synthesize a tone (testing without YouTube) |
@@ -82,4 +96,5 @@ Set `YTDLP_PRE=--pre` to ride the nightly channel if stable lags a breakage.
 pip install -r requirements.txt
 SONGSERVER_MOCK=1 uvicorn app:app --port 8000
 curl 'http://localhost:8000/prepare?q=test+song'
+pip install pytest httpx && python -m pytest test_app.py   # needs ffmpeg
 ```

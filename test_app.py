@@ -1,0 +1,165 @@
+"""Offline tests: no YouTube, no real music server, no Twilio."""
+import http.server
+import json
+import os
+import subprocess
+import tempfile
+import threading
+
+import pytest
+
+os.environ["FILES_DIR"] = tempfile.mkdtemp()
+os.environ.pop("MUSIC_SERVER_URL", None)
+
+import app as server  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+DEFAULT_URL = server.MUSIC_SERVER_URL
+client = TestClient(server.app, base_url="https://songs.test")
+BOT = "ERROR: [youtube] abc: Sign in to confirm you\u2019re not a bot."
+
+
+def wav(seconds):
+    return subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+                           "-ac", "1", "-ar", "8000", "-f", "wav", "-"], check=True, capture_output=True).stdout
+
+
+SONG = wav(200)
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch):
+    server._music_asks.clear()
+    monkeypatch.setattr(server, "MOCK", False)
+    for p in server.FILES_DIR.glob("*"):
+        p.unlink()
+    tries = []
+
+    class Blocked:
+        def __init__(self, opts):
+            tries.append(opts)
+            raise RuntimeError(BOT)
+    monkeypatch.setattr(server.yt_dlp, "YoutubeDL", Blocked)
+    return tries
+
+
+@pytest.fixture
+def music(monkeypatch):
+    state = {"asked": [], "file": SONG, "status": 200, "answer": None}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["asked"].append(self.path)
+            if self.path.startswith("/files/"):
+                body, code = state["file"], 200
+            elif state["status"] in (301, 302):
+                self.send_response(state["status"])
+                self.send_header("Location", base + "/files/x.wav")
+                self.end_headers()
+                return
+            else:
+                answer = state["answer"]
+                body = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+                code = state["status"]
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{httpd.server_port}"
+    state["base"] = base
+    state["answer"] = {"ok": True, "url": base + "/files/x.wav", "size_kb": 1}
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    monkeypatch.setattr(server, "MUSIC_SERVER_URL", base)
+    yield state
+    httpd.shutdown()
+
+
+def prepare(q="Amazing Grace & more"):
+    return client.get("/prepare", params={"q": q})
+
+
+@pytest.mark.parametrize("mode", ["clip", "full"])
+def test_song_from_the_music_server_is_a_sendable_mp3(music, clean, monkeypatch, mode, tmp_path):
+    monkeypatch.setattr(server, "AUDIO_MODE", mode)
+    monkeypatch.setattr(server, "CLIP_SECONDS", 90)
+    data = prepare().json()["data"]
+    assert data["url"].startswith("https://songs.test/files/") and data["url"].endswith(".mp3")
+    assert music["asked"][0] == "/prepare?q=Amazing+Grace+%26+more" and clean == []
+    r = client.get(data["url"])
+    assert r.headers["content-type"] == "audio/mpeg" and 0 < len(r.content) <= server.MAX_MEDIA_BYTES
+    out = tmp_path / "a.mp3"
+    out.write_bytes(r.content)
+    want = 73 if mode == "clip" else 200  # 73 s is all that fits the size limit at 48 kbps
+    assert abs(server._probe_duration(str(out)) - want) < 1
+
+
+def test_a_repeat_is_not_asked_for_again(music):
+    prepare(), prepare()
+    assert len([p for p in music["asked"] if p.startswith("/prepare")]) == 1
+
+
+TROUBLE = {
+    "refused": {"answer": {"ok": False, "error": "no_results"}},
+    "long recording in parts": {"parts": 4},
+    "link to another host": {"answer": {"ok": True, "url": "https://elsewhere.test/files/x.wav"}},
+    "link that only looks right": {"look": True},
+    "not json": {"answer": b"<html>"},
+    "json list": {"answer": b"[]"},
+    "server error": {"status": 502},
+    "redirect": {"status": 302},
+    "empty file": {"file": b""},
+    "not audio": {"file": b"<html>oops</html>" * 100},
+}
+
+
+@pytest.mark.parametrize("name", TROUBLE)
+def test_trouble_falls_back_to_youtube_and_the_old_failure_answer(music, clean, name):
+    t = dict(TROUBLE[name])
+    if t.pop("look", None):
+        t["answer"] = {"ok": True, "url": music["base"] + ".elsewhere.test/files/x.wav"}
+    if "parts" in t:
+        t["answer"] = dict(music["answer"], part=1, parts=t.pop("parts"))
+    music.update(t)
+    r = prepare()
+    # What the text workflow relies on: 200 and an empty url = apology, no charge.
+    assert r.status_code == 200 and r.json()["data"] == {"url": ""} and "bot_check" in r.json()["error"]
+    assert len(clean) == 2
+
+
+def test_too_big_a_file_is_dropped(music, clean, monkeypatch):
+    monkeypatch.setattr(server, "MAX_SOURCE_BYTES", 100_000)
+    assert prepare().json()["data"]["url"] == "" and len(clean) == 2
+
+
+def test_server_that_is_down_falls_back(clean, monkeypatch):
+    monkeypatch.setattr(server, "MUSIC_SERVER_URL", "http://127.0.0.1:9")
+    assert prepare().json()["data"]["url"] == "" and len(clean) == 2
+
+
+def test_hourly_limit_protects_the_phone_line(music, clean, monkeypatch):
+    monkeypatch.setattr(server, "MUSIC_MAX_PER_HOUR", 3)
+    got = [bool(prepare(f"song {n}").json()["data"]["url"]) for n in range(5)]
+    assert got == [True, True, True, False, False]
+    assert len([p for p in music["asked"] if p.startswith("/prepare")]) == 3
+    for n in range(3):  # an hour later there is room again
+        server._music_asks[n] -= 3601
+    assert prepare("song 9").json()["data"]["url"]
+
+
+def test_nothing_changes_until_the_variable_is_set(clean, monkeypatch):
+    assert DEFAULT_URL == "" and server.MUSIC_SERVER_URL == ""
+    monkeypatch.setattr(server, "_from_music_server", lambda *a: pytest.fail("asked"))
+    assert prepare().json()["data"]["url"] == "" and len(clean) == 2
+    assert client.get("/healthz").json()["music_server"] is False
+
+
+@pytest.mark.parametrize("value,kept", [("https://music.test/", "https://music.test"), ("http://music.test", ""),
+                                        ("https://music.test/path", ""), ("https://a@b.test", ""), ("junk", "")])
+def test_only_a_plain_https_address_is_used(value, kept):
+    out = subprocess.run(["python", "-c", "import app; print('URL=' + app.MUSIC_SERVER_URL)"],
+                         env={**os.environ, "MUSIC_SERVER_URL": value}, capture_output=True, text=True)
+    assert f"URL={kept}\n" in out.stdout

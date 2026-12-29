@@ -32,6 +32,13 @@ Env knobs (all optional):
     FETCH_TIMEOUT_S=85       total budget per /prepare (Render/Cloudflare kills ~100s)
     FILE_TTL_S=21600         delete served files after 6h
     MAX_CONCURRENT=1         yt-dlp+ffmpeg jobs in parallel
+    MUSIC_SERVER_URL=        https address of the phone line's song server. Set: a song is
+                             asked for there first, and this server's own yt-dlp is only
+                             the second try. Empty (default): own yt-dlp only.
+                             Its files are made for phone calls (8 kHz), so they sound duller
+    MUSIC_TIMEOUT_S=42       how long to wait for its answer (its own limit is 37.5s)
+    MUSIC_MAX_PER_HOUR=20    asks at most this often, so text requests can't use up
+                             the YouTube access that phone callers need
     PUBLIC_BASE_URL=         override link host (default: derived from request)
     COOKIES_FILE=            netscape cookies.txt (entrypoint sets it from YTDLP_COOKIES_B64)
     YTDLP_EXTRACTOR_ARGS=    e.g. "youtube:player_client=android_vr,tv" (debug override)
@@ -47,7 +54,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
 from pathlib import Path
 
 import yt_dlp
@@ -75,6 +87,13 @@ FETCH_TIMEOUT_S = _int("FETCH_TIMEOUT_S", 85)
 FILE_TTL_S = _int("FILE_TTL_S", 6 * 3600)
 MAX_CONCURRENT = _int("MAX_CONCURRENT", 1)
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+MUSIC_SERVER_URL = os.environ.get("MUSIC_SERVER_URL", "").strip().rstrip("/")
+if MUSIC_SERVER_URL and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", MUSIC_SERVER_URL):
+    log.error("MUSIC_SERVER_URL ignored (must be https://host)")
+    MUSIC_SERVER_URL = ""
+MUSIC_TIMEOUT_S = _int("MUSIC_TIMEOUT_S", 42)
+MUSIC_MAX_PER_HOUR = _int("MUSIC_MAX_PER_HOUR", 20)
+MAX_SOURCE_BYTES = 60_000_000
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
 EXTRACTOR_ARGS_RAW = os.environ.get("YTDLP_EXTRACTOR_ARGS", "")
 MOCK = os.environ.get("SONGSERVER_MOCK", "") == "1"
@@ -159,7 +178,7 @@ def _ydl_opts(tmpdir: str, player_client: str | None = None) -> dict:
         "match_filter": yt_dlp.utils.match_filter_func(
             f"duration<{MAX_DURATION_S} & !is_live"
         ),
-        "max_filesize": 60_000_000,
+        "max_filesize": MAX_SOURCE_BYTES,
         "paths": {"home": tmpdir},
         "outtmpl": {"default": "%(id)s.%(ext)s"},
         "retries": 4,
@@ -195,6 +214,53 @@ def _classify_error(msg: str) -> str:
     return "download_error"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+_http = urllib.request.build_opener(_NoRedirect)
+_music_asks: deque[float] = deque()  # when the music server was asked, last hour
+_music_lock = threading.Lock()
+
+
+def _music_allowed() -> bool:
+    now = time.monotonic()
+    with _music_lock:
+        while _music_asks and now - _music_asks[0] >= 3600:
+            _music_asks.popleft()
+        if len(_music_asks) >= MUSIC_MAX_PER_HOUR:
+            return False
+        _music_asks.append(now)
+        return True
+
+
+def _from_music_server(query: str, tmpdir: str) -> dict:
+    """The song from the phone line's song server. Raises when it has none to give."""
+    if not _music_allowed():
+        raise RuntimeError("hourly limit reached")
+    deadline = time.monotonic() + MUSIC_TIMEOUT_S + 10
+    ask = f"{MUSIC_SERVER_URL}/prepare?{urllib.parse.urlencode({'q': query})}"
+    with _http.open(ask, timeout=MUSIC_TIMEOUT_S) as resp:
+        body = json.loads(resp.read(65536))
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        raise RuntimeError(f"answered {str(body.get('error') if isinstance(body, dict) else 'nonsense')[:40]}")
+    url = str(body.get("url") or "")
+    if body.get("parts") or not url.startswith(f"{MUSIC_SERVER_URL}/files/"):
+        raise RuntimeError("not one whole song")  # a long recording cut in parts
+    dst, size = Path(tmpdir) / "music-server-audio", 0
+    with _http.open(url, timeout=10) as resp, dst.open("wb") as out:
+        while chunk := resp.read(65536):
+            size += len(chunk)
+            if size > MAX_SOURCE_BYTES or time.monotonic() > deadline:
+                raise RuntimeError("file too large or too slow")
+            out.write(chunk)
+    if _probe_duration(str(dst)) <= 0:
+        raise RuntimeError("file is not audio")
+    log.info("got the song from the music server (%s bytes)", size)
+    return {"id": "", "title": query, "duration": None, "filepath": str(dst)}
+
+
 def _search_and_download(query: str, tmpdir: str) -> dict:
     """Blocking: search YouTube, download best audio. Returns info of the entry."""
     if MOCK:  # sandbox/local testing without YouTube access
@@ -206,6 +272,13 @@ def _search_and_download(query: str, tmpdir: str) -> dict:
         )
         return {"id": "mock0000000", "title": f"MOCK {query}", "duration": 200,
                 "filepath": str(src)}
+
+    if MUSIC_SERVER_URL:
+        try:
+            return _from_music_server(query, tmpdir)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("no song from the music server, trying YouTube here: %s", str(exc)[:180])
+            (Path(tmpdir) / "music-server-audio").unlink(missing_ok=True)
 
     last_err = None
     for attempt, client in enumerate((None, RETRY_CLIENT_CHAIN)):
@@ -405,7 +478,7 @@ async def healthz():
             "deno": shutil.which("deno") is not None,
             "cookies": bool(COOKIES_FILE and Path(COOKIES_FILE).exists()),
             "cookie_diag": _COOKIE_DIAG,
-            "audio_mode": AUDIO_MODE,
+            "audio_mode": AUDIO_MODE, "music_server": bool(MUSIC_SERVER_URL),
             "files": len(list(FILES_DIR.glob("*.mp3"))), "mock": MOCK}
 
 
